@@ -1,9 +1,14 @@
 -- AlertTeammates Mod: Makes nearby NPCs react when a teammate is hit
--- VERSION 4 — Debug Build: whitelist diagnostics, FName + class name logging
-
-print("[AlertTeammates] === MOD LOADED: VERSION 4 (DEBUG + WHITELIST FIX) ===\n")
+-- VERSION 4
 
 local UEHelpers = require("UEHelpers")
+
+local DEBUG_MODE = false
+local function dprint(msg)
+    if DEBUG_MODE then
+        print(msg)
+    end
+end
 
 -- ============================================================
 -- ENEMY KEYWORD WHITELIST
@@ -26,14 +31,14 @@ local enemyKeywords = {
 -- CHANGED: "mythic" + "dawn" (two vague tokens) → "mythicdawn" (specific compound)
 -- This prevents false positives on innocuous NPC names containing "dawn" or "mythic" alone.
 
-print("[AlertTeammates] Whitelist active: " .. tostring(#enemyKeywords) .. " enemy keywords loaded.\n")
-
 -- ============================================================
 -- HELPERS
 -- ============================================================
 
 local function get_tesref_component(actor)
-    return actor.TESRefComponent or actor.RefComponent or actor.TESReferenceComponent
+    local ok, res = pcall(function() return actor.TESRefComponent or actor.RefComponent or actor.TESReferenceComponent end)
+    if ok then return res end
+    return nil
 end
 
 local function get_formidinstance_from_actor(actor)
@@ -62,6 +67,19 @@ local function execute_console(command)
 end
 
 -- ============================================================
+-- SUMMON SYSTEM HELPERS
+-- ============================================================
+
+-- Safely checks if an actor is a summoned creature by class name
+local function IsSummon(pawn)
+    if not pawn or not pawn:IsValid() then return false end
+    local className = ""
+    local ok, cn = pcall(function() return pawn:GetClass():GetFName():ToString() end)
+    if ok and cn then className = cn end
+    return string.find(string.lower(className), "summon") ~= nil
+end
+
+-- ============================================================
 -- WHITELIST CHECK — returns isEnemy (bool) + resolvedName (string)
 -- FIX: uses GetClass():GetFName() (Blueprint class name) not
 --      GetFName() (actor instance name, which is a runtime ID).
@@ -85,6 +103,7 @@ local function IsEnemy(pawn)
     local instanceLower = string.lower(instanceName)
     local debugLabel    = className .. "|" .. instanceName
 
+    -- Whitelist keywords check
     for _, keyword in ipairs(enemyKeywords) do
         if string.find(classLower, keyword, 1, true) or string.find(instanceLower, keyword, 1, true) then
             return true, debugLabel
@@ -97,7 +116,7 @@ end
 -- THROTTLE
 -- ============================================================
 local lastHitTimes = {}
-local HIT_COOLDOWN = 3.0
+local HIT_COOLDOWN = 6.0
 
 -- ============================================================
 -- MAIN HOOK
@@ -118,29 +137,23 @@ local function OnCombatHitTaken(Context, HitEvent)
     pcall(function() victimInstanceName     = victim:GetFName():ToString() end)
     pcall(function() instigatorInstanceName = instigator:GetFName():ToString() end)
 
-    -- Always print who hit whom so we can trace whitelist decisions
-    print("[AlertTeammates] HIT: Attacker=[" .. instigatorInstanceName .. "]  Target=[" .. victimInstanceName .. "]\n")
+    if IsSummon(victim) or IsSummon(instigator) then
+        return
+    end
 
     -- Classify both parties against the whitelist
-    local isInstigatorEnemy, instigatorLabel = IsEnemy(instigator)
-    local isVictimEnemy,     victimLabel     = IsEnemy(victim)
-
-    print("[AlertTeammates]   Attacker → isEnemy=" .. tostring(isInstigatorEnemy) .. "  resolved=[" .. instigatorLabel .. "]\n")
-    print("[AlertTeammates]   Target   → isEnemy=" .. tostring(isVictimEnemy)     .. "  resolved=[" .. victimLabel .. "]\n")
+    local isInstigatorEnemy, _ = IsEnemy(instigator)
+    local isVictimEnemy, _     = IsEnemy(victim)
 
     local targetToAttack = nil
 
     if isInstigatorEnemy and not isVictimEnemy then
         targetToAttack = victim
-        print("[AlertTeammates]   → ENEMY hit FRIEND. Will alert enemies vs: [" .. victimInstanceName .. "]\n")
     elseif not isInstigatorEnemy and isVictimEnemy then
         targetToAttack = instigator
-        print("[AlertTeammates]   → FRIEND hit ENEMY. Will alert enemies vs: [" .. instigatorInstanceName .. "]\n")
     elseif not isInstigatorEnemy and not isVictimEnemy then
-        print("[AlertTeammates]   → FRIEND hit FRIEND (friendly fire). IGNORING.\n")
         return
     else
-        print("[AlertTeammates]   → ENEMY hit ENEMY (infighting). IGNORING.\n")
         return
     end
 
@@ -148,83 +161,136 @@ local function OnCombatHitTaken(Context, HitEvent)
     local victimFullName = victim:GetFullName()
     local currentTime = os.clock()
     if lastHitTimes[victimFullName] and (currentTime - lastHitTimes[victimFullName]) < HIT_COOLDOWN then
-        print("[AlertTeammates]   → Throttled (cooldown active). Skipping.\n")
         return
     end
     lastHitTimes[victimFullName] = currentTime
 
     local victimLoc = victim:K2_GetActorLocation()
     if not victimLoc then
-        print("[AlertTeammates]   → Failed to get victim location. Aborting.\n")
         return
     end
 
-    -- Scan nearby enemy pawns and alert them
-    local pawns = FindAllOf("VPairedPawn") or {}
-    print("[AlertTeammates]   → Scanning " .. tostring(#pawns) .. " VPairedPawn(s) for nearby enemies...\n")
+    local vFullName = victimFullName
+    local vInstanceName = victimInstanceName
+    local aFullName = ""
+    pcall(function() aFullName = targetToAttack:GetFullName() end)
+    local vx, vy, vz = victimLoc.X, victimLoc.Y, victimLoc.Z
 
-    local alertCount    = 0
-    local skippedFriendly = 0
-    local skippedDist   = 0
-    local skippedPlayer = 0
+    -- Delay the actual alert by 5 seconds (5000 ms)
+    -- This allows stealth/one-shot play: if the victim dies before the alert fires, we cancel it.
+    ExecuteWithDelay(5000, function()
+        ExecuteInGameThread(function()
+            -- Prune entries older than 2x cooldown
+            local now = os.clock()
+            for k, t in pairs(lastHitTimes) do
+                if (now - t) > HIT_COOLDOWN * 2 then
+                    lastHitTimes[k] = nil
+                end
+            end
 
-    for _, character in ipairs(pawns) do
-        if not character:IsValid() then goto continue end
-        if character:GetFullName() == victimFullName then goto continue end
+            local pawns = FindAllOf("VPairedPawn") or {}
+            
+            local freshVictim = nil
+            local freshAttacker = nil
 
-        -- Skip the player
-        local charClassName = ""
-        pcall(function() charClassName = character:GetClass():GetFullName() end)
-        if string.find(charClassName, "OblivionPlayerCharacter") then
-            skippedPlayer = skippedPlayer + 1
-            goto continue
-        end
+            for _, pawn in ipairs(pawns) do
+                if pawn:IsValid() then
+                    local pName = ""
+                    pcall(function() pName = pawn:GetFullName() end)
+                    if pName == vFullName then freshVictim = pawn end
+                    if pName == aFullName then freshAttacker = pawn end
+                end
+            end
 
-        -- Skip friendlies — only alert enemies
-        local charIsEnemy, charLabel = IsEnemy(character)
-        if not charIsEnemy then
-            skippedFriendly = skippedFriendly + 1
-            goto continue
-        end
+            if not freshVictim then
+                return
+            end
+            
+            if not freshAttacker then
+                return
+            end
 
-        -- Distance check (12 m = 1200 UU → squared = 1 440 000)
-        local charLoc = character:K2_GetActorLocation()
-        if not charLoc then goto continue end
-        local dx = victimLoc.X - charLoc.X
-        local dy = victimLoc.Y - charLoc.Y
-        local dz = victimLoc.Z - charLoc.Z
-        local distSq = dx*dx + dy*dy + dz*dz
-        if distSq > 1440000 then
-            skippedDist = skippedDist + 1
-            goto continue
-        end
+            -- Check if freshVictim has died (stealth kill check)
+            local isDead = false
+            local ok, res = pcall(function() return freshVictim:IsDead() end)
+            if ok and res then
+                isDead = true
+            else
+                local ok2, state = pcall(function() return freshVictim:GetLifeState() end)
+                if ok2 and (state == 3 or state == 4) then
+                    isDead = true
+                end
+            end
 
-        -- Passed all checks — alert this friendly NPC
-        local charName = "<error>"
-        pcall(function() charName = character:GetFName():ToString() end)
-        local distM = math.sqrt(distSq) / 100.0
-        print("[AlertTeammates]     ALERTING [" .. charLabel .. "] @ " .. string.format("%.1f", distM) .. "m\n")
-        alertCount = alertCount + 1
+            if isDead then
+                return
+            end
 
-        pcall(function() character:SwitchToCombatMoveset() end)
+            -- Update victimLoc in case they moved
+            local newLoc = freshVictim:K2_GetActorLocation()
+            if newLoc then
+                vx, vy, vz = newLoc.X, newLoc.Y, newLoc.Z
+            end
 
-        local teammateFormID = get_formidinstance_from_actor(character)
-        local attackerFormID  = get_formidinstance_from_actor(targetToAttack)
-        if teammateFormID and attackerFormID then
-            local cmd = string.format('"0x%x".StartCombat "0x%x"', teammateFormID, attackerFormID)
-            print("[AlertTeammates]       executing: " .. cmd .. "\n")
-            execute_console(cmd)
-        else
-            print("[AlertTeammates]       WARNING: FormID missing. teammate=" .. tostring(teammateFormID) .. " attacker=" .. tostring(attackerFormID) .. "\n")
-        end
+            for _, character in ipairs(pawns) do
+                if not character:IsValid() then goto continue end
+                local charFullName = ""
+                pcall(function() charFullName = character:GetFullName() end)
+                if charFullName == vFullName then goto continue end
 
-        ::continue::
-    end
+                -- Skip the player
+                local charClassName = ""
+                pcall(function() charClassName = character:GetClass():GetFullName() end)
+                if string.find(charClassName, "OblivionPlayerCharacter") then
+                    goto continue
+                end
 
-    print("[AlertTeammates]   → Done. Alerted=" .. alertCount ..
-          "  SkipFriendly=" .. skippedFriendly ..
-          "  SkipDist=" .. skippedDist ..
-          "  SkipPlayer=" .. skippedPlayer .. "\n")
+                -- Skip summons
+                if IsSummon(character) then
+                    goto continue
+                end
+
+                -- Skip friendlies — only alert enemies
+                local charIsEnemy, _ = IsEnemy(character)
+                if not charIsEnemy then
+                    goto continue
+                end
+
+                -- Distance check (12 m = 1200 UU → squared = 1 440 000)
+                local charLoc = character:K2_GetActorLocation()
+                if not charLoc then goto continue end
+                local dx = vx - charLoc.X
+                local dy = vy - charLoc.Y
+                local dz = vz - charLoc.Z
+                local distSq = dx*dx + dy*dy + dz*dz
+                if distSq > 1440000 then
+                    goto continue
+                end
+
+                -- Passed all checks — alert this friendly NPC
+                local bInCombat = false
+                pcall(function() bInCombat = character.bInCombatStance end)
+                if bInCombat then
+                    goto continue
+                end
+
+                -- Re-validate both actors RIGHT BEFORE extracting FormIDs
+                -- to minimize the race window between check and use
+                if not character:IsValid() or not freshAttacker:IsValid() then
+                    goto continue
+                end
+
+                local teammateFormID = get_formidinstance_from_actor(character)
+                local attackerFormID  = get_formidinstance_from_actor(freshAttacker)
+                if teammateFormID and attackerFormID then
+                    local cmd = string.format('"0x%x".StartCombat "0x%x"', teammateFormID, attackerFormID)
+                    pcall(function() execute_console(cmd) end)
+                end
+
+                ::continue::
+            end
+        end)
+    end)
 end
 
 -- ============================================================
@@ -235,9 +301,6 @@ local attempts = 0
 
 LoopAsync(1000, function()
     if isHooked or attempts >= 50 then
-        if not isHooked then
-            print("[AlertTeammates] FAILED to hook after 50 attempts.\n")
-        end
         return true
     end
 
@@ -248,12 +311,8 @@ LoopAsync(1000, function()
 
     if success then
         isHooked = true
-        print("[AlertTeammates] Hook registered after " .. tostring(attempts) .. " attempt(s). Mod ready.\n")
         return true
     else
-        if attempts == 1 then
-            print("[AlertTeammates] Hook not ready, retrying... err=" .. tostring(err) .. "\n")
-        end
         return false
     end
 end)
